@@ -1,0 +1,102 @@
+name: Verify GRH-Lean (pinned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: "Project edition to build"
+        type: choice
+        options:
+          - grh-compact
+          - grh
+        default: grh-compact
+
+permissions:
+  contents: read
+
+env:
+  PINNED_COMMIT: "72fead102f663d5c7a407964a13dc0cf9d977207"
+  EDITION: ${{ inputs.edition }}
+
+jobs:
+  build-and-check-axioms:
+    name: Build ${{ inputs.edition }} and print axioms
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.edition }}
+
+    steps:
+      - name: Check out the pinned commit
+        uses: actions/checkout@v4
+        with:
+          ref: 72fead102f663d5c7a407964a13dc0cf9d977207
+
+      - name: Restore project build cache (.lake/build only)
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ inputs.edition }}/.lake/build
+          key: grh-lake-build-${{ inputs.edition }}-${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain') }}
+          restore-keys: |
+            grh-lake-build-${{ inputs.edition }}-
+
+      - name: Install elan and the pinned Lean toolchain
+        run: |
+          curl https://elan.lean-lang.org -sSf | sh -s -- -y --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat lean-toolchain)"
+          elan default "$(cat lean-toolchain)"
+          lean --version
+          lake --version
+
+      - name: Download Mathlib prebuilt cache
+        run: |
+          set -o pipefail
+          lake exe cache get 2>&1 | tee cache-get.log
+
+      - name: Build the project (bank progress even on timeout)
+        id: build
+        timeout-minutes: 270
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee build.log
+          echo "lake build exit: ${PIPESTATUS[0]}" | tee build-exit.txt
+
+      - name: Save project build cache (always, unique key per run)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ inputs.edition }}/.lake/build
+          key: grh-lake-build-${{ inputs.edition }}-${{ hashFiles('**/lake-manifest.json', '**/lean-toolchain') }}-${{ github.run_id }}
+
+      - name: Print axioms for the five headline theorems
+        id: axioms
+        if: steps.build.outcome == 'success'
+        run: |
+          set -o pipefail
+          lake env lean scripts/PrintAxioms.lean 2>&1 | tee axioms.txt
+
+      - name: Upload axiom output and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grh-verify-${{ inputs.edition }}-run${{ github.run_id }}
+          path: |
+            ${{ inputs.edition }}/axioms.txt
+            ${{ inputs.edition }}/build.log
+            ${{ inputs.edition }}/build-exit.txt
+            ${{ inputs.edition }}/cache-get.log
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Gate — fail the run if the build did not complete
+        if: steps.build.outcome != 'success'
+        run: |
+          echo "Build did not complete in this run (outcome: ${{ steps.build.outcome }})."
+          echo "Progress was banked to the cache; re-run this workflow to resume."
+          exit 1
